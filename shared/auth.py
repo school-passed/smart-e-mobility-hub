@@ -5,6 +5,10 @@ Replaces the temporary role selector while keeping compatibility with app.py.
 
 from __future__ import annotations
 
+import base64
+import datetime
+import re
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -19,8 +23,10 @@ from shared.state import get_state
 AUTH_USER_KEY = "auth_current_user"
 AUTH_MODE_KEY = "auth_mode"
 
-# Public registration is restricted to student roles. Operator remains a seeded demo account.
 VALID_ROLES = [ROLE_STUDENT, ROLE_PRIVATE_EV_STUDENT]
+
+_EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+_DOB_REGEX = re.compile(r"^\d{2}/\d{2}/\d{4}$")
 
 _DEFAULT_USERS: list[dict[str, str]] = [
     {
@@ -28,14 +34,16 @@ _DEFAULT_USERS: list[dict[str, str]] = [
         "username": "student",
         "password": "123",
         "role": ROLE_STUDENT,
-        "display_name": "Demo Student",
+        "display_name": "Nguyễn Văn A",
+        "dob": "01/01/2006",
     },
     {
         "user_id": "PSTU-001",
         "username": "pstudent",
         "password": "123",
         "role": ROLE_PRIVATE_EV_STUDENT,
-        "display_name": "Demo Private EV Student",
+        "display_name": "Trần Minh B",
+        "dob": "15/05/2005",
     },
     {
         "user_id": "OP-001",
@@ -43,8 +51,31 @@ _DEFAULT_USERS: list[dict[str, str]] = [
         "password": "123",
         "role": ROLE_OPERATOR,
         "display_name": "Demo Operator",
+        "dob": "01/01/1995",
     },
 ]
+
+
+def _is_valid_email(email: str) -> bool:
+    return bool(_EMAIL_REGEX.match(email))
+
+
+def _validate_dob(dob_str: str) -> str | None:
+    """Validate DD/MM/YYYY format, calendar validity, and year in [1020, 2011]."""
+    dob_str = (dob_str or "").strip()
+    if not dob_str:
+        return None
+    if not _DOB_REGEX.match(dob_str):
+        return "Ngày sinh phải đúng định dạng DD/MM/YYYY (ví dụ: 05/01/2005)."
+    day_s, month_s, year_s = dob_str.split("/")
+    day, month, year = int(day_s), int(month_s), int(year_s)
+    if not (1020 <= year <= 2011):
+        return "Năm sinh phải từ 1020 đến 2011."
+    try:
+        datetime.date(year, month, day)
+    except ValueError:
+        return "Ngày sinh không tồn tại trên lịch."
+    return None
 
 
 def _ensure_users(state: dict[str, Any]) -> list[dict[str, str]]:
@@ -68,18 +99,23 @@ def sign_in(state: dict[str, Any], username: str, password: str) -> tuple[bool, 
     username = (username or "").strip().lower()
     password = (password or "").strip()
     if not username or not password:
-        return False, "Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.", None
+        return False, "Vui lòng nhập đầy đủ email và mật khẩu.", None
 
     users = _ensure_users(state)
+    seeded_usernames = {u["username"].lower() for u in _DEFAULT_USERS}
+    if username not in seeded_usernames and not _is_valid_email(username):
+        return False, "Email không đúng định dạng (ví dụ: yourname@email.com).", None
+
     user = next((u for u in users if u["username"].lower() == username), None)
     if user is None or user["password"] != password:
-        return False, "Sai tên đăng nhập hoặc mật khẩu.", None
+        return False, "Sai email hoặc mật khẩu.", None
 
     session_user = {
         "user_id": user["user_id"],
         "username": user["username"],
         "role": user["role"],
         "display_name": user["display_name"],
+        "dob": user.get("dob", "01/01/2006"),
     }
     return True, f"Đăng nhập thành công ({user['display_name']}).", session_user
 
@@ -90,17 +126,25 @@ def sign_up(
     password: str,
     confirm_password: str,
     display_name: str,
-    role: str,
+    role: str = ROLE_STUDENT,
+    dob: str = "",
 ) -> tuple[bool, str, dict[str, str] | None]:
     username = (username or "").strip().lower()
     password = (password or "").strip()
     confirm_password = (confirm_password or "").strip()
     display_name = (display_name or "").strip()
+    dob = (dob or "").strip()
 
     if not username or not password or not display_name:
         return False, "Vui lòng điền đầy đủ thông tin bắt buộc.", None
-    if len(password) < 3:
-        return False, "Mật khẩu phải có ít nhất 3 ký tự.", None
+    if dob:
+        dob_err = _validate_dob(dob)
+        if dob_err:
+            return False, dob_err, None
+    if not _is_valid_email(username):
+        return False, "Email không đúng định dạng (ví dụ: yourname@email.com).", None
+    if len(password) < 8:
+        return False, "Mật khẩu phải có ít nhất 8 ký tự.", None
     if password != confirm_password:
         return False, "Mật khẩu xác nhận không khớp.", None
     if role not in VALID_ROLES:
@@ -108,14 +152,16 @@ def sign_up(
 
     users = _ensure_users(state)
     if any(u["username"].lower() == username for u in users):
-        return False, "Tên đăng nhập đã tồn tại. Vui lòng chọn tên khác.", None
+        return False, "Email đã tồn tại. Vui lòng sử dụng email khác.", None
 
+    final_dob = dob or "01/01/2006"
     new_user = {
         "user_id": _generate_user_id(users, role),
         "username": username,
         "password": password,
         "role": role,
         "display_name": display_name,
+        "dob": final_dob,
     }
     users.append(new_user)
     session_user = {
@@ -123,80 +169,580 @@ def sign_up(
         "username": new_user["username"],
         "role": new_user["role"],
         "display_name": new_user["display_name"],
+        "dob": final_dob,
     }
     return True, f"Đăng ký thành công! Mã tài khoản: {new_user['user_id']}.", session_user
 
 
+def change_password(
+    state: dict[str, Any],
+    user_id: str,
+    old_password: str,
+    new_password: str,
+    confirm_password: str,
+) -> tuple[bool, str]:
+    old_password = (old_password or "").strip()
+    new_password = (new_password or "").strip()
+    confirm_password = (confirm_password or "").strip()
+
+    if not old_password or not new_password or not confirm_password:
+        return False, "Vui lòng nhập đầy đủ các trường mật khẩu."
+    if len(new_password) < 8:
+        return False, "Mật khẩu mới phải có ít nhất 8 ký tự."
+    if new_password != confirm_password:
+        return False, "Xác nhận mật khẩu mới không khớp."
+
+    users = _ensure_users(state)
+    user = next((u for u in users if u["user_id"] == user_id), None)
+    if user is None:
+        return False, "Không tìm thấy tài khoản."
+    if user["password"] != old_password:
+        return False, "Mật khẩu hiện tại không đúng."
+
+    user["password"] = new_password
+    return True, "Đổi mật khẩu thành công!"
+
+
 def sign_out() -> None:
     st.session_state.pop(AUTH_USER_KEY, None)
+    st.session_state.pop("mobile_nav_tab", None)
+    st.session_state.pop("mobile_selected_station", None)
+    st.session_state.pop("nav_page", None)
+    st.session_state.pop("_pending_nav_page", None)
+    st.session_state["auth_screen"] = "welcome"
+    for k in list(st.session_state.keys()):
+        if k.startswith(("sub01_", "sub02_", "sub03_")):
+            st.session_state.pop(k, None)
 
 
-def render_auth(state: dict[str, Any] | None = None) -> dict[str, str] | None:
-    """Render Sign In / Sign Up / Sign Out UI.
+def _load_welcome_bg_data_uri() -> str:
+    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    if assets_dir.exists():
+        for img_path in sorted(assets_dir.glob("welcome_bg*")):
+            if img_path.is_file():
+                ext = img_path.suffix.lower().lstrip(".")
+                mime = "jpeg" if ext in ("jpg", "jpeg") else (ext or "png")
+                encoded = base64.b64encode(img_path.read_bytes()).decode("utf-8")
+                return f"data:image/{mime};base64,{encoded}"
+    return ""
 
-    When signed in, displays account info and Sign Out button in the sidebar
-    and returns ``current_user``. When signed out, renders the Sign In / Sign Up
-    screens in the main area and returns ``None``.
-    """
-    app_state = state if state is not None else get_state()
-    _ensure_users(app_state)
 
-    current_user: dict[str, str] | None = st.session_state.get(AUTH_USER_KEY)
-    if current_user is not None:
-        with st.sidebar:
-            st.markdown("### Tài khoản")
-            st.info(
-                f"**{current_user['display_name']}**\n\n"
-                f"ID: `{current_user['user_id']}` · Role: `{current_user['role']}`"
-            )
-            if st.button("Sign Out", use_container_width=True, key="auth_sign_out_btn"):
-                sign_out()
-                st.rerun()
-        return current_user
+def _render_field_error(message: str | None) -> None:
+    if message:
+        st.markdown(f'<div class="auth-field-error">{message}</div>', unsafe_allow_html=True)
 
-    # Chưa đăng nhập: hiển thị màn hình Sign In / Sign Up
-    st.title("Smart E-Mobility Hub · Authentication")
-    tab_login, tab_signup = st.tabs(["Sign In (Đăng nhập)", "Sign Up (Đăng ký)"])
 
-    with tab_login:
-        with st.form("auth_signin_form"):
-            username = st.text_input("Username", placeholder="student / pstudent / operator")
-            password = st.text_input("Password", type="password", placeholder="123")
-            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-        if submitted:
-            ok, msg, user = sign_in(app_state, username, password)
-            if ok and user is not None:
-                st.session_state[AUTH_USER_KEY] = user
-                st.success(msg)
-                st.rerun()
+_AUTH_UI_CSS = """
+<style>
+[data-testid="stAppViewContainer"],
+[data-testid="stMain"] {
+    background-color: #E2E8F0 !important;
+    padding-top: 0 !important;
+}
+header[data-testid="stHeader"] {
+    background: transparent !important;
+    height: 0px !important;
+    min-height: 0px !important;
+}
+[data-testid="stToolbar"],
+[data-testid="stDecoration"],
+div[data-testid="stElementContainer"]:has(style),
+div[data-testid="stMarkdown"]:has(style) {
+    display: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: 0 !important;
+}
+[data-testid="stMain"] .block-container {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    max-width: 420px !important;
+    min-height: 790px !important;
+    padding: 0 22px 26px 22px !important;
+    margin: 12px auto !important;
+    background-color: #FFFFFF !important;
+    border-radius: 38px !important;
+    border: 6px solid #1E293B !important;
+    overflow: hidden !important;
+    box-shadow: 0 20px 48px rgba(15, 23, 42, 0.18) !important;
+}
+@media (max-width: 500px) {
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"] {
+        background-color: #FFFFFF !important;
+    }
+    [data-testid="stMain"] .block-container {
+        max-width: 100% !important;
+        min-height: 100vh !important;
+        margin: 0 !important;
+        border-radius: 0 !important;
+        border: none !important;
+        box-shadow: none !important;
+    }
+}
+[data-testid="stMain"] .block-container [data-testid="stVerticalBlock"] {
+    gap: 0.55rem !important;
+}
+.auth-hero-banner {
+    position: relative;
+    margin-top: 0 !important;
+    margin-left: -22px;
+    margin-right: -22px;
+    width: calc(100% + 44px);
+    height: 615px;
+    background-color: #1E293B;
+    background-size: cover;
+    background-position: center 8%;
+    background-repeat: no-repeat;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 24px 22px;
+    box-sizing: border-box;
+}
+.auth-hero-sub {
+    color: #FFFFFF;
+    font-size: 1.5rem;
+    font-weight: 800;
+    line-height: 1.15;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.auth-hero-main {
+    color: #8CE600;
+    font-size: 1.75rem;
+    font-weight: 900;
+    line-height: 1.15;
+    margin-top: 2px;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+.auth-sheet-cap {
+    background: #FFFFFF;
+    border-radius: 26px 26px 0 0;
+    margin-top: -24px;
+    margin-left: -22px;
+    margin-right: -22px;
+    width: calc(100% + 44px);
+    height: 24px;
+    position: relative;
+    z-index: 2;
+}
+.auth-welcome-caption {
+    text-align: center;
+    font-size: 0.85rem;
+    color: #6B7280;
+    margin: 2px 0 10px 0;
+    position: relative;
+    z-index: 3;
+}
+.auth-title {
+    font-size: 1.55rem;
+    font-weight: 800;
+    color: #111827;
+    margin: 8px 0 12px 0;
+    letter-spacing: -0.01em;
+}
+.auth-field-error {
+    color: #DC2626;
+    font-size: 0.74rem;
+    font-weight: 600;
+    margin-top: -3px;
+    margin-bottom: 2px;
+    padding-left: 4px;
+    line-height: 1.3;
+}
+div[data-testid="stElementContainer"]:has(+ div[data-testid="stElementContainer"] .auth-field-error) div[data-baseweb="input"] {
+    border-color: #EF4444 !important;
+    background-color: #FEF2F2 !important;
+}
+div[data-testid="stTextInput"] {
+    width: 100% !important;
+}
+div[data-testid="stTextInput"] label {
+    min-height: auto !important;
+    margin-bottom: 3px !important;
+}
+div[data-testid="stTextInput"] label p {
+    font-size: 0.8rem !important;
+    font-weight: 700 !important;
+    color: #111827 !important;
+}
+div[data-testid="stTextInput"] div[data-baseweb="input"] {
+    background-color: #F9FAFB !important;
+    border: 1px solid #E5E7EB !important;
+    border-radius: 12px !important;
+    min-height: 44px !important;
+    height: 44px !important;
+    box-shadow: none !important;
+    width: 100% !important;
+}
+div[data-testid="stTextInput"] div[data-baseweb="input"]:focus-within {
+    border-color: #8CE600 !important;
+    background-color: #FFFFFF !important;
+}
+div[data-testid="stTextInput"] input {
+    background-color: transparent !important;
+    font-size: 0.86rem !important;
+    color: #111827 !important;
+    padding-left: 38px !important;
+    background-repeat: no-repeat !important;
+    background-position: 12px center !important;
+    background-size: 16px 16px !important;
+}
+div[data-testid="stTextInput"] input::placeholder {
+    color: #9CA3AF !important;
+}
+div[class*="st-key-auth_reg_name"] input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%239CA3AF' stroke-width='1.8'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' d='M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z'/%3E%3C/svg%3E") !important;
+}
+div[class*="st-key-auth_reg_dob"] input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%239CA3AF' stroke-width='1.8'%3E%3Crect x='3' y='4' width='18' height='18' rx='2' ry='2'/%3E%3Cline x1='16' y1='2' x2='16' y2='6'/%3E%3Cline x1='8' y1='2' x2='8' y2='6'/%3E%3Cline x1='3' y1='10' x2='21' y2='10'/%3E%3C/svg%3E") !important;
+}
+div[class*="st-key-auth_reg_email"] input,
+div[class*="st-key-auth_login_user"] input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%239CA3AF' stroke-width='1.8'%3E%3Crect x='2' y='4' width='20' height='16' rx='2'/%3E%3Cpath d='m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7'/%3E%3C/svg%3E") !important;
+}
+div[class*="st-key-auth_reg_pass"] input,
+div[class*="st-key-auth_reg_confirm"] input,
+div[class*="st-key-auth_login_pass"] input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%239CA3AF' stroke-width='1.8'%3E%3Crect x='3' y='11' width='18' height='11' rx='2' ry='2'/%3E%3Cpath d='M7 11V7a5 5 0 0 1 10 0v4'/%3E%3C/svg%3E") !important;
+}
+div[data-testid="stCheckbox"] label p {
+    font-size: 0.8rem !important;
+    color: #374151 !important;
+}
+div[data-testid="stButton"] button[kind="primary"] {
+    background-color: #8CE600 !important;
+    color: #111827 !important;
+    border: none !important;
+    border-radius: 999px !important;
+    font-weight: 800 !important;
+    font-size: 0.95rem !important;
+    min-height: 46px !important;
+    box-shadow: 0 4px 12px rgba(140, 230, 0, 0.25) !important;
+}
+div[data-testid="stButton"] button[kind="primary"] p {
+    color: #111827 !important;
+    font-weight: 800 !important;
+}
+div[data-testid="stButton"] button[kind="secondary"] {
+    background-color: #FFFFFF !important;
+    color: #111827 !important;
+    border: 1.5px solid #E5E7EB !important;
+    border-radius: 999px !important;
+    font-weight: 700 !important;
+    min-height: 46px !important;
+}
+div[data-testid="stButton"] button[kind="secondary"] p {
+    color: #111827 !important;
+    font-weight: 700 !important;
+}
+div[class*="st-key-auth_back_btn"] div[data-testid="stButton"] button {
+    width: 38px !important;
+    height: 38px !important;
+    min-height: 38px !important;
+    border-radius: 999px !important;
+    background-color: #F3F4F6 !important;
+    border: none !important;
+    color: #111827 !important;
+    padding: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+div[class*="st-key-auth_back_btn"] div[data-testid="stButton"] button p {
+    font-size: 1.3rem !important;
+    font-weight: 600 !important;
+    line-height: 1 !important;
+    margin: 0 !important;
+}
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_remember"]) {
+    align-items: center !important;
+}
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 5px !important;
+    margin-top: 4px !important;
+}
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) > div[data-testid="stColumn"] {
+    width: auto !important;
+    flex: 0 0 auto !important;
+    display: flex !important;
+    align-items: center !important;
+}
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) [data-testid="stVerticalBlock"],
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) [data-testid="stElementContainer"],
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) [data-testid="stMarkdown"],
+div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-auth_switch_"]) [data-testid="stButton"] {
+    display: flex !important;
+    align-items: center !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: 22px !important;
+    min-height: 22px !important;
+}
+.auth-switch-label {
+    font-size: 0.82rem;
+    color: #6B7280;
+    line-height: 22px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+}
+div[class*="st-key-auth_switch_"] div[data-testid="stButton"] button {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    min-height: 22px !important;
+    height: 22px !important;
+    padding: 0 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+}
+div[class*="st-key-auth_switch_"] div[data-testid="stButton"] button p {
+    color: #111827 !important;
+    font-size: 0.82rem !important;
+    font-weight: 800 !important;
+    margin: 0 !important;
+    line-height: 22px !important;
+    height: 22px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    white-space: nowrap !important;
+}
+</style>
+"""
+
+
+def render_auth(state: dict[str, Any]) -> dict[str, Any] | None:
+    if st.session_state.get(AUTH_USER_KEY):
+        return st.session_state[AUTH_USER_KEY]
+
+    with st.container(key="auth_root_container"):
+        st.markdown(_AUTH_UI_CSS, unsafe_allow_html=True)
+        st.session_state.setdefault("auth_screen", "welcome")
+        screen = st.session_state["auth_screen"]
+
+        if screen == "welcome":
+            bg_uri = _load_welcome_bg_data_uri()
+            if bg_uri:
+                st.markdown(
+                    f"""
+                    <div class="auth-hero-banner" style="background-image: url('{bg_uri}');"></div>
+                    <div class="auth-sheet-cap"></div>
+                    """,
+                    unsafe_allow_html=True,
+                )
             else:
-                st.error(msg)
+                st.markdown(
+                    """
+                    <div class="auth-hero-banner" style="background-image: linear-gradient(160deg, #0F172A 0%, #1E293B 60%, #365314 100%);">
+                        <div class="auth-hero-sub">Welcome to</div>
+                        <div class="auth-hero-main">Smart E-mobility Hub</div>
+                    </div>
+                    <div class="auth-sheet-cap"></div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
-        st.caption("Tài khoản demo nhanh (mật khẩu chung: `123`): `student`, `pstudent`, `operator`.")
-
-    with tab_signup:
-        with st.form("auth_signup_form"):
-            new_display_name = st.text_input("Họ và tên hiển thị", placeholder="Nguyễn Văn A")
-            new_username = st.text_input("Tên đăng nhập (Username)", placeholder="nguyenvana")
-            new_role = st.selectbox("Vai trò (Role)", VALID_ROLES)
-            new_password = st.text_input("Mật khẩu", type="password")
-            confirm_password = st.text_input("Xác nhận mật khẩu", type="password")
-            reg_submitted = st.form_submit_button("Sign Up", type="primary", use_container_width=True)
-        if reg_submitted:
-            ok, msg, user = sign_up(
-                app_state,
-                new_username,
-                new_password,
-                confirm_password,
-                new_display_name,
-                new_role,
+            st.markdown(
+                '<div class="auth-welcome-caption">Đăng nhập hoặc đăng ký để tiếp tục</div>',
+                unsafe_allow_html=True,
             )
-            if ok and user is not None:
-                st.session_state[AUTH_USER_KEY] = user
-                st.success(msg)
+            if st.button("Tạo tài khoản mới", type="primary", use_container_width=True, key="auth_go_reg"):
+                st.session_state["auth_reg_submitted"] = False
+                st.session_state["auth_screen"] = "register"
                 st.rerun()
-            else:
-                st.error(msg)
+            if st.button("Đã có tài khoản", use_container_width=True, key="auth_go_login"):
+                st.session_state["auth_login_submitted"] = False
+                st.session_state["auth_screen"] = "login"
+                st.rerun()
+            return None
+
+        top_spacer = 64 if screen == "login" else 42
+        st.markdown(f"<div style='height:{top_spacer}px;'></div>", unsafe_allow_html=True)
+        if st.button("‹", key="auth_back_btn"):
+            st.session_state["auth_reg_submitted"] = False
+            st.session_state["auth_login_submitted"] = False
+            st.session_state["auth_screen"] = "welcome"
+            st.rerun()
+
+        if screen == "login":
+            st.markdown('<div class="auth-title">Đăng nhập</div>', unsafe_allow_html=True)
+            login_submitted = st.session_state.get("auth_login_submitted", False)
+            seeded_usernames = {u["username"].lower() for u in _DEFAULT_USERS}
+
+            email = st.text_input("Email", placeholder="yourname@email.com", key="auth_login_user")
+            email_clean = email.strip().lower()
+            email_err: str | None = None
+            if email_clean:
+                if email_clean not in seeded_usernames and not _is_valid_email(email_clean):
+                    email_err = "Email không đúng định dạng (ví dụ: yourname@email.com)."
+            elif login_submitted:
+                email_err = "Vui lòng nhập email."
+            _render_field_error(email_err)
+
+            password = st.text_input("Mật khẩu", placeholder="Nhập mật khẩu của bạn", type="password", key="auth_login_pass")
+            pass_err: str | None = None
+            if not password.strip() and login_submitted:
+                pass_err = "Vui lòng nhập mật khẩu."
+            _render_field_error(pass_err)
+
+            c1, c2 = st.columns([1.3, 1])
+            c1.checkbox("Ghi nhớ đăng nhập", value=False, key="auth_remember")
+            c2.markdown(
+                '<div style="text-align:right;font-size:0.79rem;font-weight:700;color:#111827;white-space:nowrap;">Quên mật khẩu?</div>',
+                unsafe_allow_html=True,
+            )
+
+            st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+            if st.button("Đăng nhập", type="primary", use_container_width=True, key="auth_submit_login"):
+                st.session_state["auth_login_submitted"] = True
+                if email_err or not email_clean or not password.strip():
+                    st.rerun()
+                ok, msg, user_obj = sign_in(state, email_clean, password)
+                if ok and user_obj:
+                    st.session_state["auth_login_submitted"] = False
+                    st.session_state[AUTH_USER_KEY] = user_obj
+                    st.rerun()
+                else:
+                    _render_field_error(msg)
+
+            sw1, sw2 = st.columns([1, 1])
+            sw1.markdown('<span class="auth-switch-label">Chưa có tài khoản?</span>', unsafe_allow_html=True)
+            if sw2.button("Đăng ký", key="auth_switch_to_reg"):
+                st.session_state["auth_reg_submitted"] = False
+                st.session_state["auth_screen"] = "register"
+                st.rerun()
+
+        else:
+            st.markdown('<div class="auth-title">Tạo tài khoản mới</div>', unsafe_allow_html=True)
+            reg_submitted = st.session_state.get("auth_reg_submitted", False)
+            users = _ensure_users(state)
+
+            fullname = st.text_input("Họ và tên", placeholder="Nguyễn Văn A", key="auth_reg_name")
+            name_err: str | None = None
+            if not fullname.strip() and reg_submitted:
+                name_err = "Vui lòng nhập họ và tên."
+            _render_field_error(name_err)
+
+            dob = st.text_input("Ngày sinh", placeholder="DD/MM/YYYY", key="auth_reg_dob")
+            dob_err: str | None = None
+            if dob.strip():
+                dob_err = _validate_dob(dob)
+            elif reg_submitted:
+                dob_err = "Vui lòng nhập ngày sinh (DD/MM/YYYY)."
+            _render_field_error(dob_err)
+
+            email = st.text_input("Email", placeholder="yourname@email.com", key="auth_reg_email")
+            email_clean = email.strip().lower()
+            email_err = None
+            if email_clean:
+                if not _is_valid_email(email_clean):
+                    email_err = "Email không đúng định dạng (ví dụ: yourname@email.com)."
+                elif any(u["username"].lower() == email_clean for u in users):
+                    email_err = "Email đã tồn tại. Vui lòng sử dụng email khác."
+            elif reg_submitted:
+                email_err = "Vui lòng nhập email."
+            _render_field_error(email_err)
+
+            password = st.text_input("Mật khẩu", placeholder="Tối thiểu 8 ký tự", type="password", key="auth_reg_pass")
+            pass_clean = password.strip()
+            pass_err = None
+            if pass_clean:
+                if len(pass_clean) < 8:
+                    pass_err = "Mật khẩu phải có ít nhất 8 ký tự."
+            elif reg_submitted:
+                pass_err = "Vui lòng nhập mật khẩu."
+            _render_field_error(pass_err)
+
+            confirm_pass = st.text_input("Xác nhận mật khẩu", placeholder="Nhập lại mật khẩu", type="password", key="auth_reg_confirm")
+            confirm_clean = confirm_pass.strip()
+            confirm_err: str | None = None
+            if confirm_clean:
+                if confirm_clean != pass_clean:
+                    confirm_err = "Mật khẩu xác nhận không khớp."
+            elif reg_submitted:
+                confirm_err = "Vui lòng nhập lại mật khẩu xác nhận."
+            _render_field_error(confirm_err)
+
+            agreed = st.checkbox("Tôi đồng ý với các **Điều khoản & Quy định**", value=False, key="auth_reg_agree")
+            agree_err = "Vui lòng đồng ý với các Điều khoản & Quy định." if (reg_submitted and not agreed) else None
+            _render_field_error(agree_err)
+
+            st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+            if st.button("Tạo tài khoản", type="primary", use_container_width=True, key="auth_submit_reg"):
+                st.session_state["auth_reg_submitted"] = True
+                has_errors = any([
+                    not fullname.strip(),
+                    not dob.strip() or dob_err is not None,
+                    not email_clean or email_err is not None,
+                    not pass_clean or pass_err is not None,
+                    not confirm_clean or confirm_err is not None,
+                    not agreed,
+                ])
+                if has_errors:
+                    st.rerun()
+                else:
+                    ok, msg, user_obj = sign_up(
+                        state=state,
+                        username=email_clean,
+                        password=pass_clean,
+                        confirm_password=confirm_clean,
+                        display_name=fullname.strip(),
+                        role=ROLE_STUDENT,
+                        dob=dob.strip(),
+                    )
+                    if ok and user_obj:
+                        st.session_state["auth_reg_submitted"] = False
+                        st.session_state[AUTH_USER_KEY] = user_obj
+                        st.rerun()
+                    else:
+                        _render_field_error(msg)
+
+            sw1, sw2 = st.columns([1, 1])
+            sw1.markdown('<span class="auth-switch-label">Đã có tài khoản?</span>', unsafe_allow_html=True)
+            if sw2.button("Đăng nhập", key="auth_switch_to_login"):
+                st.session_state["auth_login_submitted"] = False
+                st.session_state["auth_screen"] = "login"
+                st.rerun()
+
+        # === [TEMP] NÚT ĐĂNG NHẬP DEMO (XÓA SAU KHI HOÀN THIỆN UI) ===
+        st.markdown(
+            """
+            <style>
+            div[class*="st-key-temp_demo_login"] div[data-testid="stButton"] button {
+                min-height: 30px !important;
+                height: 30px !important;
+                padding: 0 12px !important;
+                font-size: 0.75rem !important;
+                border-radius: 999px !important;
+                background-color: #F3F4F6 !important;
+                color: #4B5563 !important;
+                border: 1px solid #E5E7EB !important;
+                box-shadow: none !important;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        _, _col_demo = st.columns([2.8, 1.2])
+        with _col_demo:
+            if st.button("⚡ Demo", key="temp_demo_login", use_container_width=True, help="Đăng nhập nhanh để test UI"):
+                users = _ensure_users(state)
+                student = next((u for u in users if u.get("role") == ROLE_STUDENT), _DEFAULT_USERS[0])
+                st.session_state[AUTH_USER_KEY] = {
+                    "user_id": student["user_id"],
+                    "username": student["username"],
+                    "role": student["role"],
+                    "display_name": student["display_name"],
+                    "dob": student.get("dob", "01/01/2006"),
+                }
+                st.rerun()
+        # === [END TEMP] ===
 
     return None
 
