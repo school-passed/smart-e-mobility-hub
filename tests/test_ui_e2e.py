@@ -15,6 +15,8 @@ from modules.sub04 import service as charging
 from modules.sub05 import service as operations
 from modules.sub06 import service as simulation
 from modules.sub06.ui import SCENARIOS
+from shared import auth
+from shared.enums import ROLE_PRIVATE_EV_STUDENT
 from shared.state import get_sandbox_store, get_state, reset_state
 
 APP_PATH = str((Path(__file__).resolve().parents[1] / "app.py").resolve())
@@ -447,6 +449,70 @@ class StreamlitUIEndToEndTests(unittest.TestCase):
         self.assertTrue(any("Hết ô đỗ hỗ trợ sạc" in slot.label for slot in slots))
         self.assertFalse(any(button.key == "s3_cg_confirm" for button in app.button))
         self.assertFalse(state["charging_requests"])
+
+    def test_charging_access_and_confirmed_point_after_switching_accounts(self):
+        from streamlit.testing.v1 import AppTest
+
+        state = get_state()
+        ok, _, second = auth.sign_up(
+            state, "ev-second", "12345678", "12345678", "Private EV 2", ROLE_PRIVATE_EV_STUDENT,
+        )
+        self.assertTrue(ok)
+        app = AppTest.from_file(APP_PATH, default_timeout=30).run()
+        self._login(app, "pstudent")
+        day = datetime.now().astimezone().date() + timedelta(days=1)
+
+        def select_charging_from_metro_details():
+            app.button(key="mob_nav_explore").click().run()
+            app.button(key="s1_hub_ok_HUB-01").click().run()
+            app.button(key="s1_svc_off_charger").click().run()
+
+        def open_metro_charging():
+            select_charging_from_metro_details()
+            app.button(key="s1_det_book_chg").click().run()
+            self.assertEqual(app.session_state["s3_view"], "charging")
+            self.assertEqual(app.session_state["s3_selected_hub"], "HUB-01")
+            app.date_input(key="s3_cg_day").set_value(day).run()
+
+        open_metro_charging()
+        self.assertIn("11:30", app.button(key="s3_ts_on_0").label)
+        app.button(key="s3_cg_confirm").click().run()
+        first = state["charging_requests"][0]
+        self.assertEqual((first["student_id"], first["status"]), ("PSTU-001", "PENDING"))
+        self.assertTrue(any(first["request_id"] in row.value for row in app.caption))
+
+        app.button(key="mob_nav_profile").click().run()
+        app.button(key="prof_sw_stu").click().run()
+        app.button(key="mob_nav_parking").click().run()
+        self.assertTrue(app.button(key="s3_svc_open_parking").disabled)
+        self.assertTrue(app.button(key="s3_svc_open_charging").disabled)
+        self.assertFalse(any(row.key == "s3_cs_home" for row in app.button))
+        self.assertFalse(any(first["request_id"] in row.value for row in app.caption))
+        select_charging_from_metro_details()
+        self.assertTrue(app.button(key="s1_det_book_chg").disabled)
+
+        app.button(key="mob_nav_profile").click().run()
+        app.button(key="prof_signout").click().run()
+        self._login(app, "operator")
+        app.button(key="operator_nav_button_schedule").click().run()
+        app.button(key=f"sub04_propose_{first['request_id']}").click().run()
+        schedule = state["charging_schedules"][0]
+        app.button(key=f"sub04_confirm_{schedule['schedule_id']}").click().run()
+        self.assertEqual(schedule["charging_point_id"], "CP-001")
+        self.assertEqual(schedule["status"], "CONFIRMED")
+
+        app.button(key="operator_sign_out").click().run()
+        self._login(app, "ev-second", "12345678")
+        open_metro_charging()
+        self.assertFalse(app.exception)
+        self.assertTrue(app.button(key="s3_cp_bz_CP-001").disabled)
+        self.assertIn("1 trụ có thể chọn", app.button(key="s3_ts_on_0").label)
+        app.button(key="s3_cg_confirm").click().run()
+        self.assertFalse(app.exception)
+        second_request = state["charging_requests"][1]
+        self.assertEqual(second_request["student_id"], second["user_id"])
+        self.assertEqual(second_request["preferred_charging_point_id"], "CP-002")
+        self.assertEqual(first["start_time"], second_request["start_time"])
 
     def test_invalid_charging_submission_does_not_book_parking(self):
         from streamlit.testing.v1 import AppTest

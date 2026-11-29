@@ -11,6 +11,8 @@ from modules.sub03 import service as parking
 from modules.sub04 import service as charging
 from modules.sub05 import service as operations
 from modules.sub06 import service as simulation
+from shared import auth
+from shared.enums import ROLE_PRIVATE_EV_STUDENT
 from shared.state import available_vehicle, free_spaces, get_sandbox_store, reset_state
 
 
@@ -141,6 +143,81 @@ class ExceptionFlowTests(unittest.TestCase):
         with patch.object(charging, "_now", return_value=requested_end):
             self.assertEqual(charging.expire_unused_schedules(self.state), 1)
             self.assertEqual(self.state["charging_schedules"][0]["status"], "EXPIRED")
+
+    def test_student_role_cannot_create_private_parking_or_charging(self):
+        student_id = "STU-001"
+        start = datetime.now().astimezone().replace(second=0, microsecond=0) + timedelta(hours=1)
+        end = start + timedelta(hours=1)
+
+        # Reproduce records that might have been created before role checks.
+        hold = parking.create_temporary_hold(self.state, "PS-001", student_id)
+        reservation = parking.confirm_parking_reservation(
+            self.state, hold["hold_id"], student_id, "59A-12345", start.isoformat(), end.isoformat(),
+        )
+        outstanding_hold = parking.create_temporary_hold(self.state, "PS-004", student_id)
+        signed_in, _, student = auth.sign_in(self.state, "student", "123")
+        self.assertTrue(signed_in)
+        self.assertEqual(student["user_id"], student_id)
+        before = deepcopy(self.state)
+
+        with self.assertRaisesRegex(ValueError, "Private EV Student"):
+            parking.create_temporary_hold(self.state, "PS-007", student_id)
+        with self.assertRaisesRegex(ValueError, "Private EV Student"):
+            parking.confirm_parking_reservation(
+                self.state, outstanding_hold["hold_id"], student_id, "59A-12345",
+                start.isoformat(), end.isoformat(),
+            )
+        with self.assertRaisesRegex(ValueError, "Private EV Student"):
+            parking.request_charging_at_hub(
+                self.state, student_id, "HUB-01", "59A-12345", start.isoformat(), end.isoformat(), 30, 85,
+                preferred_point_id="CP-001",
+            )
+        with self.assertRaisesRegex(ValueError, "Private EV Student"):
+            parking.create_charging_request(
+                self.state, reservation["reservation_id"], student_id, 30, 85, end.isoformat(),
+            )
+        self.assertEqual(self.state, before)
+
+    def test_same_point_is_shared_as_preference_until_an_operator_confirms(self):
+        _, _, first = auth.sign_in(self.state, "pstudent", "123")
+        ok, _, second = auth.sign_up(
+            self.state, "ev-second", "12345678", "12345678", "Private EV 2", ROLE_PRIVATE_EV_STUDENT,
+        )
+        self.assertTrue(ok)
+        start = (datetime.now().astimezone() + timedelta(days=1)).replace(hour=11, minute=30, second=0, microsecond=0)
+        end = start + timedelta(minutes=90)
+
+        def submit(user, point_id):
+            return parking.request_charging_at_hub(
+                self.state, user["user_id"], "HUB-01", "59A-12345",
+                start.isoformat(), end.isoformat(), 30, 85, preferred_point_id=point_id,
+            )
+
+        first_request = submit(first, "CP-001")
+        second_request = submit(second, "CP-001")
+        self.assertEqual((first_request["status"], second_request["status"]), ("PENDING", "PENDING"))
+        self.assertFalse(self.state["charging_schedules"])
+        first_draft = charging.propose_charging_schedule(self.state, first_request["request_id"])
+        second_draft = charging.propose_charging_schedule(self.state, second_request["request_id"])
+        self.assertEqual(first_draft["charging_point_id"], second_draft["charging_point_id"])
+        charging.confirm_charging_schedule(self.state, first_draft["schedule_id"])
+
+        with self.assertRaisesRegex(ValueError, "Trùng lịch trên cùng trụ"):
+            charging.confirm_charging_schedule(self.state, second_draft["schedule_id"])
+        self.assertEqual(second_request["status"], "PENDING")
+        self.assertTrue(parking.cancel_charging_request(
+            self.state, second_request["request_id"], second["user_id"],
+        )[0])
+
+        option = parking.get_charging_booking_option(self.state, second["user_id"], "HUB-01", start, end)
+        self.assertEqual(option["point_ids"], ["CP-002"])
+        before = deepcopy(self.state)
+        with self.assertRaisesRegex(ValueError, "Trụ ưu tiên vừa hết khả dụng"):
+            submit(second, "CP-001")
+        self.assertEqual(self.state, before)
+        new_request = submit(second, "CP-002")
+        new_draft = charging.propose_charging_schedule(self.state, new_request["request_id"])
+        self.assertEqual(charging.confirm_charging_schedule(self.state, new_draft["schedule_id"])["charging_point_id"], "CP-002")
 
     def test_invalid_automatic_charge_booking_changes_no_space_or_hold(self):
         before = deepcopy(self.state)

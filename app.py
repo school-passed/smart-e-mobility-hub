@@ -673,6 +673,12 @@ current_user = render_auth(state, render_sidebar=False)
 if current_user is None:
     st.stop()
 
+if st.session_state.get("student_ui_owner") != current_user["user_id"]:
+    for key in list(st.session_state):
+        if key.startswith(("s1_", "s2_", "s3_")) or key == "preferred_vehicle_type":
+            del st.session_state[key]
+    st.session_state["student_ui_owner"] = current_user["user_id"]
+
 expire_unused_schedules(state)
 expire_unused_parking_reservations(state)
 role = current_user["role"]

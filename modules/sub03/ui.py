@@ -14,6 +14,7 @@ from shared.enums import (
     PARKING_AVAILABLE,
     PARKING_IN_USE,
     PARKING_RESERVED,
+    ROLE_PRIVATE_EV_STUDENT,
 )
 from shared.labels import charging_point_label
 
@@ -425,12 +426,8 @@ def _format_booking_window(start_iso: str, end_iso: str) -> str:
 
 def render(state: dict, current_user: dict) -> None:
     st.markdown(_SUB03_CSS, unsafe_allow_html=True)
-    student_id = (
-        current_user.get("user_id")
-        or current_user.get("id")
-        or current_user.get("username")
-        or "PSTU-001"
-    )
+    student_id = current_user["user_id"]
+    can_use_private_ev_services = current_user["role"] == ROLE_PRIVATE_EV_STUDENT
 
     hubs = state["hubs"]
     hub_names = {hub["hub_id"]: hub["name"] for hub in hubs}
@@ -442,6 +439,8 @@ def render(state: dict, current_user: dict) -> None:
 
     st.session_state.setdefault("s3_view", "main")
     view = st.session_state["s3_view"]
+    if view in ("parking", "charging") and not can_use_private_ev_services:
+        view = st.session_state["s3_view"] = "main"
 
     # =========================================================================
     # MÀN HÌNH 4: ĐẶT CHỖ ĐỖ THÀNH CÔNG
@@ -512,7 +511,10 @@ def render(state: dict, current_user: dict) -> None:
             """,
             unsafe_allow_html=True,
         )
-        st.caption("Lịch và trụ sạc chính thức sẽ hiển thị sau khi Operator xác nhận.")
+        st.caption(
+            f"Mã yêu cầu **{info.get('request_id', '—')}**. "
+            "Xem kết quả xác nhận của Operator trong **Phiếu đỗ & Lịch sạc của tôi**."
+        )
         if st.button("Về trang chủ", type="primary", key="s3_cs_home", **_FULL):
             st.session_state["s3_view"] = "main"
             st.rerun()
@@ -798,7 +800,7 @@ def render(state: dict, current_user: dict) -> None:
                     st.session_state["s3_cg_point"] = point_id
                     st.rerun()
 
-        st.caption("Trụ khả dụng theo khung giờ là thông tin tham khảo. Operator xác nhận phân bổ khi lập lịch.")
+        st.caption("Trụ ưu tiên được ghi vào yêu cầu. Hệ thống giữ trụ khi Operator xác nhận lịch.")
 
         st.session_state.setdefault("s3_cg_cur_val", 30)
         st.session_state.setdefault("s3_cg_tgt_val", 85)
@@ -838,7 +840,7 @@ def render(state: dict, current_user: dict) -> None:
                 st.error("Khung giờ hoặc trụ ưu tiên vừa thay đổi. Vui lòng kiểm tra và xác nhận lại.")
                 return
             try:
-                sub03_service.request_charging_at_hub(
+                request = sub03_service.request_charging_at_hub(
                     state, student_id, selected_hub_id,
                     st.session_state.get("s3_pk_plate_val", "59-M1 123.45"),
                     slot["start"].isoformat(), slot["end"].isoformat(),
@@ -846,6 +848,7 @@ def render(state: dict, current_user: dict) -> None:
                     preferred_point_id=chosen_point_id,
                 )
                 st.session_state["s3_last_charging_receipt"] = {
+                    "request_id": request["request_id"],
                     "charging_point_id": chosen_point_id,
                     "hub_id": selected_hub_id,
                     "time_range": f"{slot['start']:%d/%m/%Y} · {sel_cg_slot}",
@@ -911,6 +914,7 @@ def render(state: dict, current_user: dict) -> None:
     if st.button(
         "`🅿️` Đặt chỗ đỗ xe",
         key="s3_svc_open_parking",
+        disabled=not can_use_private_ev_services,
         **_FULL,
     ):
         st.session_state["s3_view"] = "parking"
@@ -919,10 +923,13 @@ def render(state: dict, current_user: dict) -> None:
     if st.button(
         "`⚡` Đăng ký lịch sạc",
         key="s3_svc_open_charging",
+        disabled=not can_use_private_ev_services,
         **_FULL,
     ):
         st.session_state["s3_view"] = "charging"
         st.rerun()
+    if not can_use_private_ev_services:
+        st.caption("Dịch vụ đỗ và sạc xe cá nhân dành cho tài khoản Private EV Student.")
 
     my_res = sub03_service.get_student_parking_reservations(state, student_id)
     my_reqs = sub03_service.get_student_charging_requests(state, student_id)

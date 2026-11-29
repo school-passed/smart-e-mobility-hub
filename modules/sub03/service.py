@@ -20,10 +20,22 @@ from shared.enums import (
     PARKING_RESERVED,
     PARKING_RESERVATION_EXPIRED,
     PARKING_UNAVAILABLE,
+    ROLE_PRIVATE_EV_STUDENT,
 )
 from shared.state import atomic, free_spaces, incoming_spaces, point_validity
 
 TEMPORARY_HOLD_TTL_MINUTES = 5
+
+
+def _require_private_ev_student(state: dict[str, Any], student_id: str) -> None:
+    # Authenticated app calls have a user registry. Standalone service callers
+    # may supply only the parking and charging records.
+    users = state.get("users")
+    if users is not None and not any(
+        user.get("user_id") == student_id and user.get("role") == ROLE_PRIVATE_EV_STUDENT
+        for user in users
+    ):
+        raise ValueError("Dịch vụ đỗ và sạc xe cá nhân dành cho tài khoản Private EV Student.")
 
 
 @atomic
@@ -309,6 +321,7 @@ def create_temporary_hold(
     state: dict[str, Any], space_id: str, student_id: str, now: datetime | None = None
 ) -> dict[str, Any]:
     """Hold an AVAILABLE parking space for 5 minutes."""
+    _require_private_ev_student(state, student_id)
     current_time = now or _now()
     expire_unused_parking_reservations(state, current_time)
     clean_expired_holds(state, current_time)
@@ -371,6 +384,7 @@ def confirm_parking_reservation(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Confirm a valid temporary hold into an official ParkingReservation."""
+    _require_private_ev_student(state, student_id)
     current_time = now or _now()
     existing_reservation = next(
         (
@@ -583,6 +597,7 @@ def create_charging_request(
     end_time: str | None = None,
 ) -> dict[str, Any]:
     """Create a PENDING ChargingRequest linked to a valid charger-equipped parking reservation."""
+    _require_private_ev_student(state, student_id)
     reservation = next(
         (r for r in state["parking_reservations"] if r["reservation_id"] == reservation_id),
         None,
@@ -719,6 +734,7 @@ def get_charging_booking_option(state, student_id, hub_id, start, end):
 def request_charging_at_hub(state, student_id, hub_id, license_plate, start_time, departure_time,
                             current_battery, target_battery, *, preferred_point_id=None):
     """Submit UC-07-01 only if both a suitable bay and the requested window exist."""
+    _require_private_ev_student(state, student_id)
     if not (0 <= current_battery < target_battery <= 100):
         raise ValueError("Mức pin mục tiêu phải lớn hơn mức pin hiện tại và nằm trong khoảng 1% – 100%.")
     expire_unused_parking_reservations(state)

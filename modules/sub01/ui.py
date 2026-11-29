@@ -12,6 +12,7 @@ from modules.sub01.service import (
     get_hub_list,
     get_student_reservations,
 )
+from shared.enums import ROLE_PRIVATE_EV_STUDENT
 from shared.state import available_vehicle
 
 _FULL = (
@@ -913,12 +914,18 @@ def render(state: dict, current_user: dict) -> None:
                 except ValueError as exc:
                     st.error(str(exc))
         else:
-            if st.button("Đặt trụ sạc xe cá nhân →", type="primary", key="s1_det_book_chg", **_FULL):
+            can_request_charging = current_user["role"] == ROLE_PRIVATE_EV_STUDENT
+            if st.button(
+                "Đặt trụ sạc xe cá nhân →", type="primary", key="s1_det_book_chg",
+                disabled=not can_request_charging, **_FULL,
+            ):
                 st.session_state["s3_selected_hub"] = hub["hub_id"]
                 st.session_state["s3_view"] = "charging"
                 st.session_state["s1_view"] = "home"
                 st.session_state["student_nav_tab"] = "parking"
                 st.rerun()
+            if not can_request_charging:
+                st.caption("Đăng ký sạc xe cá nhân dành cho tài khoản Private EV Student.")
         return
 
     # =========================================================================
